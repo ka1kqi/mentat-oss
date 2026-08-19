@@ -21,8 +21,6 @@ from pathlib import Path
 if __package__ in (None, ""):  # allow `python main.py` from inside the package dir
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import torch
-
 from activation_steering.activations import POOLING_STRATEGIES, collect_activations
 from activation_steering.dataset import load_contrast_dataset, shuffle_pair_labels, split_pairs
 from activation_steering.discovery import (
@@ -45,7 +43,7 @@ from activation_steering.intervention import MODES, generate_with_intervention
 from activation_steering.model import ModelWrapper
 
 
-def _parse_layers(spec: str, wrapper: ModelWrapper):
+def _parse_layers(spec: str):
     if spec == "all":
         return "all"
     return [int(x) for x in spec.split(",")]
@@ -160,14 +158,20 @@ def cmd_sweep(args) -> None:
         )
     evaluator = KeywordEvaluator(args.keywords)
 
-    layers = _parse_layers(args.layers, wrapper)
+    layers = _parse_layers(args.layers)
     gen_kwargs = {"max_new_tokens": args.max_new_tokens}
+
+    # Baselines are generated once and shared by the sweep and all controls.
+    baselines = generate_baselines(wrapper, prompts, **gen_kwargs)
+    baseline_scores = evaluator.score_many(prompts, baselines)
+    baseline_score = sum(baseline_scores) / len(prompts)
 
     records = run_sweep(
         wrapper, vector_set, prompts, evaluator,
         layers=layers, alphas=args.alphas, mode=args.mode, goal=args.goal,
         lambda_penalty=args.lambda_penalty, preserve_norm=args.preserve_norm,
-        compute_perplexity=args.perplexity, **gen_kwargs,
+        compute_perplexity=args.perplexity,
+        baselines=baselines, baseline_scores=baseline_scores, **gen_kwargs,
     )
     best = best_record(records)
 
@@ -179,10 +183,6 @@ def cmd_sweep(args) -> None:
             best_val = vector_set.validation[best.layer]
         else:
             best_val = max(vector_set.validation, key=lambda v: v.roc_auc)
-
-    # Controls at the winning configuration.
-    baselines = generate_baselines(wrapper, prompts, **gen_kwargs)
-    baseline_score = sum(evaluator.score_many(prompts, baselines)) / len(prompts)
 
     random_records = None
     if args.random_controls > 0:
@@ -266,7 +266,7 @@ def cmd_generate(args) -> None:
     wrapper = ModelWrapper.from_pretrained(args.model, device=args.device)
     vector_set = SteeringVectorSet.load(args.vector, expect_model=args.model)
     vector_set.check_compatible(wrapper)
-    layers = _parse_layers(args.layer, wrapper)
+    layers = _parse_layers(args.layer)
 
     if args.compare:
         baseline = generate_with_intervention(

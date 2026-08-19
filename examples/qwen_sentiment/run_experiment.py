@@ -28,8 +28,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-import torch
-
 from activation_steering import (
     BehaviorEvaluator,
     ModelWrapper,
@@ -212,13 +210,17 @@ def main() -> None:
                           sorted(candidates, key=lambda v: v.roc_auc, reverse=True)[:N_SWEEP_LAYERS])
     print(f"sweeping layers {sweep_layers} x alphas {ALPHAS} (mode=add, goal=increase)")
 
-    # ---- sweep ----
+    # ---- sweep (baselines computed once, reused by all controls) ----
     t2 = time.time()
     prompts = [chat_prompt(tok, q) for q in SWEEP_PROMPTS]
+    baselines = generate_baselines(wrapper, prompts, max_new_tokens=MAX_NEW_TOKENS)
+    sweep_baseline_scores = evaluator.score_many(prompts, baselines)
+    baseline_score = sum(sweep_baseline_scores) / len(prompts)
     records = run_sweep(
         wrapper, vector_set, prompts, evaluator,
         layers=sweep_layers, alphas=ALPHAS, mode="add", goal="increase",
         lambda_penalty=LAMBDA, max_new_tokens=MAX_NEW_TOKENS,
+        baselines=baselines, baseline_scores=sweep_baseline_scores,
     )
     best = best_record(records)
     n_gens = len(sweep_layers) * len(ALPHAS) * len(prompts) + len(prompts)
@@ -226,9 +228,6 @@ def main() -> None:
     print(f"sweep: {dt:.1f}s for {n_gens} generations ({dt / n_gens:.2f}s/generation)")
 
     # ---- controls at the winner ----
-    baselines = generate_baselines(wrapper, prompts, max_new_tokens=MAX_NEW_TOKENS)
-    sweep_baseline_scores = evaluator.score_many(prompts, baselines)
-    baseline_score = sum(sweep_baseline_scores) / len(prompts)
     print(f"\nrandom-vector control at layer {best.layer}, alpha {best.alpha}:")
     random_records = random_vector_control(
         wrapper, prompts, baselines, baseline_score, evaluator,

@@ -14,7 +14,7 @@ out the behavior without mediating it), which is why both are measured.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Union
 
 import torch
@@ -100,17 +100,20 @@ def evaluate_condition(
     preserve_norm: bool = False,
     compute_perplexity: bool = False,
     baseline_scores: Optional[Sequence[float]] = None,
+    scale: Optional[float] = None,
     **gen_kwargs,
 ) -> SweepRecord:
     """Run one (layer, alpha, mode) condition over all prompts.
 
     Pass baseline_scores (per-prompt) to get per-prompt improvement
     distributions on the record; without it only the mean is available.
+    `scale` is forwarded to the intervention (needed when `vector` is a
+    raw tensor in 'add' mode, where it would otherwise default to 1.0).
     """
     outputs = [
         generate_with_intervention(
             wrapper, p, vector=vector, layer=layer, alpha=alpha,
-            mode=mode, preserve_norm=preserve_norm, **gen_kwargs,
+            mode=mode, preserve_norm=preserve_norm, scale=scale, **gen_kwargs,
         )
         for p in prompts
     ]
@@ -165,36 +168,20 @@ def prompted_condition(
     steering result reported without it overstates the method: if the
     vector cannot at least approach the prompted condition, its value is
     interpretive (evidence about representations), not practical.
+
+    Caveat on this record's damage/objective: prompted outputs are
+    compared to the UNPROMPTED baselines, so a successfully prompted
+    behavior change inflates length_change and dissimilarity just like a
+    successful steering change does - read the damage figure as
+    "difference from baseline", not "degradation".
     """
-    outputs = [
-        generate_with_intervention(wrapper, p, vector=None, alpha=0.0, **gen_kwargs)
-        for p in prompted_prompts
-    ]
-    scores = evaluator.score_many(prompted_prompts, outputs)
-    behavior = sum(scores) / len(scores)
-    per_example = [collateral_metrics(b, o) for b, o in zip(baselines, outputs)]
-    collateral = mean_of(per_example)
-    dmg = damage_score(collateral)
-    improvement = _signed_improvement(behavior, baseline_score, goal)
-    per_prompt = (
-        [_signed_improvement(s, b, goal) for s, b in zip(scores, baseline_scores)]
-        if baseline_scores is not None
-        else []
+    rec = evaluate_condition(
+        wrapper, prompted_prompts, baselines, baseline_score, evaluator,
+        vector=None, layer=0, alpha=0.0, mode="ablate", goal=goal,
+        lambda_penalty=lambda_penalty, baseline_scores=baseline_scores,
+        **gen_kwargs,
     )
-    return SweepRecord(
-        layer=-1,
-        alpha=0.0,
-        mode="prompt",
-        behavior_score=behavior,
-        baseline_score=baseline_score,
-        behavior_improvement=improvement,
-        damage=dmg,
-        objective=improvement - lambda_penalty * dmg,
-        collateral=collateral,
-        outputs=outputs,
-        scores=list(scores),
-        per_prompt_improvement=per_prompt,
-    )
+    return replace(rec, layer=-1, mode="prompt")
 
 
 def run_sweep(
@@ -209,10 +196,16 @@ def run_sweep(
     lambda_penalty: float = 1.0,
     preserve_norm: bool = False,
     compute_perplexity: bool = False,
+    baselines: Optional[Sequence[str]] = None,
+    baseline_scores: Optional[Sequence[float]] = None,
     log_fn=print,
     **gen_kwargs,
 ) -> List[SweepRecord]:
     """Grid sweep over layers x alphas.
+
+    Pass precomputed baselines/baseline_scores to reuse them across the
+    sweep and any follow-up controls - generation is the slow step, and
+    with greedy decoding the baselines are identical every time.
 
     The ranking objective `behavior_improvement - lambda * damage` is a
     convenience for sorting candidates, not a claim about the right
@@ -222,8 +215,10 @@ def run_sweep(
     overstates performance; confirm winners on fresh prompts.
     """
     layer_list = wrapper.resolve_layers(layers)
-    baselines = generate_baselines(wrapper, prompts, **gen_kwargs)
-    baseline_scores = evaluator.score_many(prompts, baselines)
+    if baselines is None:
+        baselines = generate_baselines(wrapper, prompts, **gen_kwargs)
+    if baseline_scores is None:
+        baseline_scores = evaluator.score_many(prompts, baselines)
     baseline_score = sum(baseline_scores) / len(baseline_scores)
     log_fn(f"baseline behavior score: {baseline_score:.4f} over {len(prompts)} prompts")
 
@@ -425,9 +420,8 @@ def random_vector_control(
         rec = evaluate_condition(
             wrapper, prompts, baselines, baseline_score, evaluator,
             vector=rv, layer=layer, alpha=alpha, mode=mode, goal=goal,
-            lambda_penalty=lambda_penalty, **gen_kwargs,
+            lambda_penalty=lambda_penalty, scale=scale, **gen_kwargs,
         )
-        # evaluate_condition builds the record; patch in the control's scale
         records.append(rec)
         log_fn(
             f"  random vector {i}: improvement {rec.behavior_improvement:+.4f}, damage {rec.damage:.4f}"

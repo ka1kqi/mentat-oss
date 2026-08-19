@@ -17,7 +17,7 @@ dataset contrasts and whatever your evaluator scores.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -r activation_steering/requirements.txt
+pip install -e .            # or: pip install -r requirements.txt
 ```
 
 ## Quickstart

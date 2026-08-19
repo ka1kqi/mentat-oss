@@ -43,8 +43,7 @@ check downstream layers, the logits, or capture the next block's input.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from typing import Dict, Iterator, List, Optional, Union
+from typing import List, Optional, Union
 
 import torch
 

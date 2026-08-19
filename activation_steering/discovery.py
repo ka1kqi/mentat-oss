@@ -228,10 +228,10 @@ def validate_directions(
     correlational evidence only.
 
     run_probe additionally fits a logistic-regression probe on the raw
-    held-out activations (requires scikit-learn). Note the probe is fit
-    and evaluated on the same held-out set via cross-validation-free
-    train/test split, so with few examples it is noisy and can overfit;
-    treat it as a rough upper bound on linear decodability.
+    held-out activations (requires scikit-learn), scored by k-fold
+    cross-validation within the held-out set (k = min(3, class size)).
+    With few examples per fold the estimate is noisy; treat it as a
+    rough upper bound on linear decodability, not a precise number.
     """
     results = []
     n_layers = directions.shape[0]
