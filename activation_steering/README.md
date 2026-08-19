@@ -182,6 +182,41 @@ moves activations along `v` (α > 0) or against it (α < 0). See
    (layer, α) on the same prompts it reports; the report says so. Confirm
    winners on fresh prompts.
 
+## Literature-informed upgrades
+
+Four capabilities adopted from the surrounding research and tooling
+ecosystem (repeng, steering-vectors, IBM activation-steering, CAA,
+AxBench, Tan et al. 2024):
+
+1. **Prompting baseline** (`experiments.prompted_condition`). AxBench's
+   central finding is that plain prompting beats representation steering
+   on instruction-following quality. A steering result reported without
+   a "just ask for the behavior" condition overstates the method: if the
+   vector cannot approach the prompted condition, its value is
+   interpretive (evidence about representations), not practical. The
+   report prints the prompted improvement next to the steered one.
+
+2. **Per-prompt improvement distributions**
+   (`SweepRecord.improvement_stats()`). Steerability is highly variable
+   across inputs (Tan et al., NeurIPS 2024); a mean of +0.08 can be
+   eight prompts moving slightly or two moving hugely with two moving
+   *backwards*. Sweeps now record per-prompt scores and report
+   min / median / max and the fraction of prompts that moved toward the
+   goal.
+
+3. **`pca_diff` discovery** (`discover_directions(..., method=)`). The
+   first principal component of the paired differences — the default in
+   repeng and IBM's library. Sign-blind, so robust to label-noise sign
+   flips that partially cancel the mean (it is NOT robust to
+   large-magnitude outlier pairs). `mean_diff` remains the default;
+   compare both on held-out AUC.
+
+4. **Response-token pooling** (`collect_activations(...,
+   mask_prefixes=)`). The position-selection lesson from Contrastive
+   Activation Addition: pool only where the behavioral signal lives.
+   Pass per-text prefixes (e.g. the chat template through the assistant
+   header) to exclude boilerplate and the user turn from pooling.
+
 ## Interpreting the report
 
 ```

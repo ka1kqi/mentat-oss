@@ -26,6 +26,7 @@ import torch
 from activation_steering.activations import POOLING_STRATEGIES, collect_activations
 from activation_steering.dataset import load_contrast_dataset, shuffle_pair_labels, split_pairs
 from activation_steering.discovery import (
+    DISCOVERY_METHODS,
     SteeringVectorSet,
     discover_directions,
     validate_directions,
@@ -64,7 +65,7 @@ def _discover_vector_set(args, wrapper: ModelWrapper):
     pos_v = acts([p.positive for p in val])
     neg_v = acts([p.negative for p in val])
 
-    directions, diff_norms = discover_directions(pos_d, neg_d)
+    directions, diff_norms = discover_directions(pos_d, neg_d, method=args.method)
     validation = validate_directions(directions, pos_v, neg_v, run_probe=getattr(args, "probe", False))
 
     vector_set = SteeringVectorSet(
@@ -74,6 +75,7 @@ def _discover_vector_set(args, wrapper: ModelWrapper):
         hidden_size=wrapper.hidden_size,
         num_layers=wrapper.num_layers,
         pooling=args.pooling,
+        method=args.method,
         metadata={
             "dataset": str(args.dataset),
             "n_pairs": len(pairs),
@@ -201,12 +203,14 @@ def cmd_sweep(args) -> None:
         shuffled = shuffle_pair_labels(pairs, seed=args.seed)
         disc_s, val_s = split_pairs(shuffled, val_fraction=args.val_fraction, seed=args.seed)
         acts = lambda texts: collect_activations(wrapper, texts, pooling=args.pooling, batch_size=args.batch_size)
-        dirs_s, norms_s = discover_directions(acts([p.positive for p in disc_s]), acts([p.negative for p in disc_s]))
+        dirs_s, norms_s = discover_directions(
+            acts([p.positive for p in disc_s]), acts([p.negative for p in disc_s]), method=args.method
+        )
         val_stats_s = validate_directions(dirs_s, acts([p.positive for p in val_s]), acts([p.negative for p in val_s]))
         shuffled_set = SteeringVectorSet(
             directions=dirs_s, diff_norms=norms_s, model_name=wrapper.model_name,
             hidden_size=wrapper.hidden_size, num_layers=wrapper.num_layers, pooling=args.pooling,
-            metadata={"control": "shuffled_labels"}, validation=val_stats_s,
+            method=args.method, metadata={"control": "shuffled_labels"}, validation=val_stats_s,
         )
         rec_s = evaluate_condition(
             wrapper, prompts, baselines, baseline_score, evaluator,
@@ -288,6 +292,8 @@ def build_parser() -> argparse.ArgumentParser:
     def discovery_args(p):
         p.add_argument("--dataset", help="JSON/JSONL file of {positive, negative} pairs")
         p.add_argument("--pooling", default="mean_tokens", choices=POOLING_STRATEGIES)
+        p.add_argument("--method", default="mean_diff", choices=DISCOVERY_METHODS,
+                       help="direction discovery: difference of means, or first PC of paired differences")
         p.add_argument("--val-fraction", type=float, default=0.25)
         p.add_argument("--seed", type=int, default=0)
         p.add_argument("--batch-size", type=int, default=8)

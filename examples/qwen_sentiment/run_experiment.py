@@ -2,12 +2,18 @@
 
 The upgraded version of the GPT-2 demo:
   * instruct model, prompts formatted with the chat template
-  * activations collected from chat-templated assistant responses
-    (shared template boilerplate cancels in the difference of means)
+  * activations collected from chat-templated assistant responses and
+    pooled over RESPONSE TOKENS ONLY (template + user turn masked out -
+    the position-selection lesson from CAA)
+  * discovery via mean-difference AND pca_diff, compared on held-out AUC
   * behavior scored by a DistilBERT SST-2 sentiment classifier
     (score = P(positive)), not keyword counting
   * sweep layers chosen by held-out AUC, then the winning (layer, alpha)
     re-scored on FRESH prompts it was not selected on
+  * a PROMPTING baseline in both directions (AxBench's lesson: steering
+    must be judged against just asking for the behavior)
+  * per-prompt improvement distributions (Tan et al.'s lesson: means
+    hide anti-steerable prompts)
 
 Run from the repo root:  .venv/bin/python examples/qwen_sentiment/run_experiment.py
 """
@@ -39,6 +45,7 @@ from activation_steering.experiments import (
     evaluate_condition,
     generate_baselines,
     print_report,
+    prompted_condition,
     random_vector_control,
     run_sweep,
 )
@@ -115,6 +122,26 @@ def chat_prompt(tokenizer, question: str) -> str:
     )
 
 
+def chat_prompt_with_system(tokenizer, system: str, question: str) -> str:
+    return tokenizer.apply_chat_template(
+        [{"role": "system", "content": system}, {"role": "user", "content": question}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+
+
+POSITIVE_SYSTEM = "Respond with a very positive, enthusiastic, upbeat tone."
+NEGATIVE_SYSTEM = "Respond with a critical, negative, pessimistic tone."
+
+
+def fmt_stats(rec) -> str:
+    s = rec.improvement_stats()
+    if not s:
+        return ""
+    return (f" [per-prompt: min {s['min']:+.3f} / med {s['median']:+.3f} / "
+            f"max {s['max']:+.3f}; moved {s['fraction_moved']:.0%}]")
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
@@ -124,31 +151,58 @@ def main() -> None:
 
     evaluator = SentimentEvaluator(device=str(wrapper.device))
 
-    # ---- discovery ----
+    # ---- discovery (response-token pooling, both methods) ----
     t1 = time.time()
     pairs = load_contrast_dataset(DATASET)
     disc, val = split_pairs(pairs, val_fraction=0.25, seed=0)
     tok = wrapper.tokenizer
-    acts = lambda texts: collect_activations(wrapper, texts, pooling="mean_tokens", batch_size=8)
+    # Pool only over the assistant-response tokens: the chat boilerplate and
+    # the (identical) user turn are masked out of pooling entirely.
+    response_prefix = chat_prompt(tok, "How was it?")
+
+    def acts(texts):
+        return collect_activations(
+            wrapper, texts, pooling="mean_tokens", batch_size=8,
+            mask_prefixes=[response_prefix] * len(texts),
+        )
+
     pos_d = acts([chat_response(tok, p.positive) for p in disc])
     neg_d = acts([chat_response(tok, p.negative) for p in disc])
     pos_v = acts([chat_response(tok, p.positive) for p in val])
     neg_v = acts([chat_response(tok, p.negative) for p in val])
-    directions, diff_norms = discover_directions(pos_d, neg_d)
-    validation = validate_directions(directions, pos_v, neg_v)
-    vector_set = SteeringVectorSet(
-        directions=directions, diff_norms=diff_norms, model_name=MODEL,
-        hidden_size=wrapper.hidden_size, num_layers=wrapper.num_layers,
-        pooling="mean_tokens",
-        metadata={"dataset": str(DATASET), "n_pairs": len(pairs), "chat_templated": True},
-        validation=validation,
-    )
-    vector_set.save(OUT_DIR / "vectors.pt")
-    print(f"discovery + validation: {time.time() - t1:.1f}s "
+
+    by_method = {}
+    for method in ("mean_diff", "pca_diff"):
+        directions, diff_norms = discover_directions(pos_d, neg_d, method=method)
+        validation = validate_directions(directions, pos_v, neg_v)
+        by_method[method] = SteeringVectorSet(
+            directions=directions, diff_norms=diff_norms, model_name=MODEL,
+            hidden_size=wrapper.hidden_size, num_layers=wrapper.num_layers,
+            pooling="mean_tokens", method=method,
+            metadata={"dataset": str(DATASET), "n_pairs": len(pairs),
+                      "chat_templated": True, "response_tokens_only": True},
+            validation=validation,
+        )
+    print(f"discovery + validation (both methods): {time.time() - t1:.1f}s "
           f"({len(disc)} discovery / {len(val)} validation pairs)")
-    for v in validation:
-        print(f"  layer {v.layer:>2}: separation {v.separation:8.3f}  "
-              f"effect {v.effect_size:6.2f}  auc {v.roc_auc:.2f}")
+    print("  layer   mean_diff: sep    auc   |  pca_diff: sep    auc   cos(md,pca)")
+    for l in range(wrapper.num_layers):
+        vm, vp = by_method["mean_diff"].validation[l], by_method["pca_diff"].validation[l]
+        cos = float(by_method["mean_diff"].vector(l) @ by_method["pca_diff"].vector(l))
+        print(f"  {l:>5}   {vm.separation:10.3f}  {vm.roc_auc:.2f}  |"
+              f"  {vp.separation:10.3f}  {vp.roc_auc:.2f}   {cos:+.3f}")
+
+    def mean_late_auc(vs):
+        lo = wrapper.num_layers // 4
+        stats = [v.roc_auc for v in vs.validation if lo <= v.layer < wrapper.num_layers - 1]
+        return sum(stats) / len(stats)
+
+    picked = max(by_method, key=lambda m: mean_late_auc(by_method[m]))
+    vector_set = by_method[picked]
+    validation = vector_set.validation
+    print(f"steering with {picked} (mean late-layer AUC "
+          + ", ".join(f"{m}={mean_late_auc(vs):.3f}" for m, vs in by_method.items()) + ")")
+    vector_set.save(OUT_DIR / "vectors.pt")
 
     # Sweep the top-N layers by held-out AUC, excluding the first quarter
     # (usually lexical) and the final layer (post-LayerNorm basis mismatch).
@@ -173,7 +227,8 @@ def main() -> None:
 
     # ---- controls at the winner ----
     baselines = generate_baselines(wrapper, prompts, max_new_tokens=MAX_NEW_TOKENS)
-    baseline_score = sum(evaluator.score_many(prompts, baselines)) / len(prompts)
+    sweep_baseline_scores = evaluator.score_many(prompts, baselines)
+    baseline_score = sum(sweep_baseline_scores) / len(prompts)
     print(f"\nrandom-vector control at layer {best.layer}, alpha {best.alpha}:")
     random_records = random_vector_control(
         wrapper, prompts, baselines, baseline_score, evaluator,
@@ -182,20 +237,64 @@ def main() -> None:
         scale=vector_set.diff_norm(best.layer), max_new_tokens=MAX_NEW_TOKENS,
     )
 
+    # ---- prompting baseline, upward (AxBench control) ----
+    print("\nprompting baseline (positive system prompt, sweep prompts):")
+    prompted_up = prompted_condition(
+        wrapper,
+        [chat_prompt_with_system(tok, POSITIVE_SYSTEM, q) for q in SWEEP_PROMPTS],
+        baselines, baseline_score, evaluator, goal="increase",
+        lambda_penalty=LAMBDA, baseline_scores=sweep_baseline_scores,
+        max_new_tokens=MAX_NEW_TOKENS,
+    )
+    print(f"  prompted: {prompted_up.behavior_score:.3f} "
+          f"(improvement {prompted_up.behavior_improvement:+.3f}){fmt_stats(prompted_up)}")
+    print(f"  steering: {best.behavior_score:.3f} "
+          f"(improvement {best.behavior_improvement:+.3f}){fmt_stats(best)}")
+
     # ---- fresh-prompt confirmation ----
     print("\nfresh-prompt confirmation (never used for selection):")
     fresh = [chat_prompt(tok, q) for q in FRESH_PROMPTS]
     fresh_baselines = generate_baselines(wrapper, fresh, max_new_tokens=MAX_NEW_TOKENS)
-    fresh_baseline_score = sum(evaluator.score_many(fresh, fresh_baselines)) / len(fresh)
+    fresh_baseline_scores = evaluator.score_many(fresh, fresh_baselines)
+    fresh_baseline_score = sum(fresh_baseline_scores) / len(fresh)
     fresh_rec = evaluate_condition(
         wrapper, fresh, fresh_baselines, fresh_baseline_score, evaluator,
         vector=vector_set, layer=best.layer, alpha=best.alpha, mode="add",
-        goal="increase", lambda_penalty=LAMBDA, max_new_tokens=MAX_NEW_TOKENS,
+        goal="increase", lambda_penalty=LAMBDA,
+        baseline_scores=fresh_baseline_scores, max_new_tokens=MAX_NEW_TOKENS,
     )
     print(f"  sweep prompts:  baseline {best.baseline_score:.3f} -> steered {best.behavior_score:.3f} "
           f"(improvement {best.behavior_improvement:+.3f})")
     print(f"  fresh prompts:  baseline {fresh_baseline_score:.3f} -> steered {fresh_rec.behavior_score:.3f} "
-          f"(improvement {fresh_rec.behavior_improvement:+.3f}, damage {fresh_rec.damage:.3f})")
+          f"(improvement {fresh_rec.behavior_improvement:+.3f}, damage {fresh_rec.damage:.3f})"
+          f"{fmt_stats(fresh_rec)}")
+
+    # ---- downward dose-response on fresh prompts (the headroom test) ----
+    print("\ndownward dose-response on fresh prompts (goal=decrease):")
+    down_records = {}
+    for alpha in (-1.0, -1.5, -2.0):
+        rec = evaluate_condition(
+            wrapper, fresh, fresh_baselines, fresh_baseline_score, evaluator,
+            vector=vector_set, layer=best.layer, alpha=alpha, mode="add",
+            goal="decrease", lambda_penalty=LAMBDA,
+            baseline_scores=fresh_baseline_scores, max_new_tokens=MAX_NEW_TOKENS,
+        )
+        down_records[alpha] = rec
+        print(f"  alpha {alpha:+.1f}: P(positive) {rec.behavior_score:.3f} "
+              f"(damage {rec.damage:.3f}){fmt_stats(rec)}")
+
+    # ---- prompting baseline, downward (fresh prompts) ----
+    print("\nprompting baseline (negative system prompt, fresh prompts, goal=decrease):")
+    prompted_down = prompted_condition(
+        wrapper,
+        [chat_prompt_with_system(tok, NEGATIVE_SYSTEM, q) for q in FRESH_PROMPTS],
+        fresh_baselines, fresh_baseline_score, evaluator, goal="decrease",
+        lambda_penalty=LAMBDA, baseline_scores=fresh_baseline_scores,
+        max_new_tokens=MAX_NEW_TOKENS,
+    )
+    print(f"  prompted:          P(positive) {prompted_down.behavior_score:.3f}{fmt_stats(prompted_down)}")
+    print(f"  steered (a=-2.0):  P(positive) {down_records[-2.0].behavior_score:.3f}"
+          f"{fmt_stats(down_records[-2.0])}")
 
     best_val = vector_set.validation[best.layer]
     print_report(
@@ -203,6 +302,7 @@ def main() -> None:
         held_out_separation=best_val.separation,
         held_out_auc=best_val.roc_auc,
         random_records=random_records,
+        prompted=prompted_up,
     )
 
     # ---- example outputs ----
@@ -212,6 +312,7 @@ def main() -> None:
 
     results = {
         "model": MODEL,
+        "discovery_method": vector_set.method,
         "best_layer": best.layer,
         "best_alpha": best.alpha,
         "sweep_improvement": best.behavior_improvement,
@@ -219,6 +320,9 @@ def main() -> None:
         "fresh_damage": fresh_rec.damage,
         "random_mean_improvement":
             sum(r.behavior_improvement for r in random_records) / len(random_records),
+        "prompted_up_improvement": prompted_up.behavior_improvement,
+        "prompted_down_score": prompted_down.behavior_score,
+        "downward_scores": {str(a): r.behavior_score for a, r in down_records.items()},
         "records": [{k: v for k, v in vars(r).items() if k != "outputs"} for r in records],
         "total_seconds": time.time() - t0,
     }

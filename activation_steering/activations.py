@@ -16,7 +16,7 @@ Pooling strategies:
 
 from __future__ import annotations
 
-from typing import List
+from typing import List, Optional
 
 import torch
 
@@ -48,6 +48,7 @@ def collect_activations(
     pooling: str = "mean_tokens",
     batch_size: int = 8,
     max_length: int = 512,
+    mask_prefixes: Optional[List[str]] = None,
 ) -> torch.Tensor:
     """Return pooled activations of shape [n_texts, n_layers, hidden_size].
 
@@ -65,15 +66,48 @@ def collect_activations(
     intervention applies to; prefer non-final layers for interventions
     (they are usually more effective anyway).
 
+    mask_prefixes: optional list (same length as texts) of per-text
+    prefixes to EXCLUDE from pooling, e.g. the chat-template boilerplate
+    and user turn, so that pooling covers only the response tokens where
+    the behavioral signal lives (the position-selection lesson from
+    Contrastive Activation Addition). Each prefix must tokenize to a
+    prefix of its full text's tokenization - true when the prefix is the
+    chat template up to and including the assistant header. Pass "" to
+    leave a text unmasked.
+
     Activations are returned on CPU in float32.
     """
     if pooling not in POOLING_STRATEGIES:
         raise ValueError(f"unknown pooling {pooling!r}; choose from {POOLING_STRATEGIES}")
+    if mask_prefixes is not None and len(mask_prefixes) != len(texts):
+        raise ValueError(f"mask_prefixes has {len(mask_prefixes)} entries for {len(texts)} texts")
 
     all_rows = []
     for start in range(0, len(texts), batch_size):
         batch = texts[start:start + batch_size]
         inputs = wrapper.tokenize(batch, max_length=max_length)
+        pool_mask = inputs["attention_mask"]
+
+        if mask_prefixes is not None:
+            prefixes = mask_prefixes[start:start + batch_size]
+            n_prefix = torch.tensor(
+                [
+                    len(wrapper.tokenizer(p)["input_ids"]) if p else 0
+                    for p in prefixes
+                ],
+                device=pool_mask.device,
+            )
+            # Rank of each real token within its row (1-based); drop the
+            # first n_prefix real tokens. Works under left- and right-padding.
+            rank = pool_mask.cumsum(dim=1)
+            pool_mask = pool_mask * (rank > n_prefix.unsqueeze(1)).long()
+            if (pool_mask.sum(dim=1) == 0).any():
+                bad = int((pool_mask.sum(dim=1) == 0).nonzero()[0]) + start
+                raise ValueError(
+                    f"mask_prefixes leaves no tokens to pool for text {bad} "
+                    "(prefix as long as the full text?)"
+                )
+
         out = wrapper.model(**inputs, output_hidden_states=True)
         hidden_states = out.hidden_states
         assert len(hidden_states) == wrapper.num_layers + 1, (
@@ -82,7 +116,7 @@ def collect_activations(
         )
         # Drop hidden_states[0] (embeddings) so index l == block l's output.
         pooled = torch.stack(
-            [_pool(h, inputs["attention_mask"], pooling) for h in hidden_states[1:]],
+            [_pool(h, pool_mask, pooling) for h in hidden_states[1:]],
             dim=1,
         )  # [batch, n_layers, hidden]
         all_rows.append(pooled.float().cpu())

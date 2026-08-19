@@ -44,6 +44,29 @@ class SweepRecord:
     objective: float               # behavior_improvement - lambda * damage
     collateral: Dict[str, float] = field(default_factory=dict)
     outputs: List[str] = field(default_factory=list)
+    scores: List[float] = field(default_factory=list)              # per-prompt evaluator scores
+    per_prompt_improvement: List[float] = field(default_factory=list)  # signed toward goal, per prompt
+
+    def improvement_stats(self) -> Optional[Dict[str, float]]:
+        """Distribution of per-prompt improvements - the mean hides a lot.
+
+        Steerability is highly variable across inputs (Tan et al. 2024):
+        a healthy result moves most prompts a little, not two prompts a
+        lot, and 'fraction_moved' exposes anti-steerable prompts that a
+        mean would launder away.
+        """
+        d = self.per_prompt_improvement
+        if not d:
+            return None
+        s = sorted(d)
+        n = len(s)
+        median = s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+        return {
+            "min": s[0],
+            "median": median,
+            "max": s[-1],
+            "fraction_moved": sum(1 for x in d if x > 0) / n,
+        }
 
 
 def generate_baselines(
@@ -76,9 +99,14 @@ def evaluate_condition(
     lambda_penalty: float,
     preserve_norm: bool = False,
     compute_perplexity: bool = False,
+    baseline_scores: Optional[Sequence[float]] = None,
     **gen_kwargs,
 ) -> SweepRecord:
-    """Run one (layer, alpha, mode) condition over all prompts."""
+    """Run one (layer, alpha, mode) condition over all prompts.
+
+    Pass baseline_scores (per-prompt) to get per-prompt improvement
+    distributions on the record; without it only the mean is available.
+    """
     outputs = [
         generate_with_intervention(
             wrapper, p, vector=vector, layer=layer, alpha=alpha,
@@ -95,6 +123,11 @@ def evaluate_condition(
     collateral = mean_of(per_example)
     dmg = damage_score(collateral)
     improvement = _signed_improvement(behavior, baseline_score, goal)
+    per_prompt = (
+        [_signed_improvement(s, b, goal) for s, b in zip(scores, baseline_scores)]
+        if baseline_scores is not None
+        else []
+    )
     layer_id = layer if isinstance(layer, int) else -1  # -1 marks multi-layer conditions
     return SweepRecord(
         layer=layer_id,
@@ -107,6 +140,60 @@ def evaluate_condition(
         objective=improvement - lambda_penalty * dmg,
         collateral=collateral,
         outputs=outputs,
+        scores=list(scores),
+        per_prompt_improvement=per_prompt,
+    )
+
+
+def prompted_condition(
+    wrapper: ModelWrapper,
+    prompted_prompts: Sequence[str],
+    baselines: Sequence[str],
+    baseline_score: float,
+    evaluator: BehaviorEvaluator,
+    goal: str,
+    lambda_penalty: float,
+    baseline_scores: Optional[Sequence[float]] = None,
+    **gen_kwargs,
+) -> SweepRecord:
+    """The PROMPTING baseline: ask for the behavior instead of steering.
+
+    prompted_prompts are the same underlying questions reformatted to
+    request the behavior (e.g. via a system message). No intervention is
+    installed. AxBench's central finding is that this baseline beats
+    representation steering on instruction-following quality, so a
+    steering result reported without it overstates the method: if the
+    vector cannot at least approach the prompted condition, its value is
+    interpretive (evidence about representations), not practical.
+    """
+    outputs = [
+        generate_with_intervention(wrapper, p, vector=None, alpha=0.0, **gen_kwargs)
+        for p in prompted_prompts
+    ]
+    scores = evaluator.score_many(prompted_prompts, outputs)
+    behavior = sum(scores) / len(scores)
+    per_example = [collateral_metrics(b, o) for b, o in zip(baselines, outputs)]
+    collateral = mean_of(per_example)
+    dmg = damage_score(collateral)
+    improvement = _signed_improvement(behavior, baseline_score, goal)
+    per_prompt = (
+        [_signed_improvement(s, b, goal) for s, b in zip(scores, baseline_scores)]
+        if baseline_scores is not None
+        else []
+    )
+    return SweepRecord(
+        layer=-1,
+        alpha=0.0,
+        mode="prompt",
+        behavior_score=behavior,
+        baseline_score=baseline_score,
+        behavior_improvement=improvement,
+        damage=dmg,
+        objective=improvement - lambda_penalty * dmg,
+        collateral=collateral,
+        outputs=outputs,
+        scores=list(scores),
+        per_prompt_improvement=per_prompt,
     )
 
 
@@ -148,13 +235,16 @@ def run_sweep(
                 vector=vector_set, layer=layer, alpha=alpha, mode=mode,
                 goal=goal, lambda_penalty=lambda_penalty,
                 preserve_norm=preserve_norm, compute_perplexity=compute_perplexity,
+                baseline_scores=baseline_scores,
                 **gen_kwargs,
             )
             records.append(rec)
+            stats = rec.improvement_stats()
+            moved = f"  moved {stats['fraction_moved']:.0%}" if stats else ""
             log_fn(
                 f"layer {layer:>3}  alpha {alpha:>5.2f}  behavior {rec.behavior_score:.4f}  "
                 f"improvement {rec.behavior_improvement:+.4f}  damage {rec.damage:.4f}  "
-                f"objective {rec.objective:+.4f}"
+                f"objective {rec.objective:+.4f}{moved}"
             )
     return records
 
@@ -357,6 +447,7 @@ def print_report(
     shuffled_improvement: Optional[float] = None,
     shuffled_separation: Optional[float] = None,
     causal: Optional[CausalValidationResult] = None,
+    prompted: Optional[SweepRecord] = None,
     log_fn=print,
 ) -> None:
     log_fn("")
@@ -372,6 +463,17 @@ def print_report(
     log_fn(f"steered behavior score:   {best.behavior_score:.4f}")
     log_fn(f"behavior improvement:     {best.behavior_improvement:+.4f}")
     log_fn(f"collateral damage:        {best.damage:.4f}")
+    stats = best.improvement_stats()
+    if stats:
+        log_fn(
+            f"per-prompt improvement:   min {stats['min']:+.4f} / median {stats['median']:+.4f} / "
+            f"max {stats['max']:+.4f}; moved toward goal: {stats['fraction_moved']:.0%}"
+        )
+    if prompted is not None:
+        log_fn(
+            f"prompting baseline:       {prompted.behavior_improvement:+.4f} improvement "
+            "(just asking for the behavior; steering should be judged against this)"
+        )
     if random_records:
         mean_rand = sum(r.behavior_improvement for r in random_records) / len(random_records)
         log_fn(f"random-vector baseline:   {mean_rand:+.4f} improvement "

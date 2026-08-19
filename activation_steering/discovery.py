@@ -29,6 +29,8 @@ from typing import List, Optional
 
 import torch
 
+DISCOVERY_METHODS = ("mean_diff", "pca_diff")
+
 
 @dataclass
 class LayerValidation:
@@ -59,6 +61,7 @@ class SteeringVectorSet:
     hidden_size: int
     num_layers: int
     pooling: str
+    method: str = "mean_diff"       # discovery method (see DISCOVERY_METHODS)
     metadata: dict = field(default_factory=dict)
     validation: List[LayerValidation] = field(default_factory=list)
 
@@ -80,6 +83,7 @@ class SteeringVectorSet:
             "hidden_size": self.hidden_size,
             "num_layers": self.num_layers,
             "pooling": self.pooling,
+            "method": self.method,
             "metadata": {**self.metadata, "saved_at": datetime.datetime.now().isoformat()},
             "validation": [vars(v) for v in self.validation],
         }
@@ -107,6 +111,7 @@ class SteeringVectorSet:
             hidden_size=payload["hidden_size"],
             num_layers=payload["num_layers"],
             pooling=payload["pooling"],
+            method=payload.get("method", "mean_diff"),
             metadata=payload["metadata"],
             validation=[LayerValidation(**v) for v in payload["validation"]],
         )
@@ -133,28 +138,73 @@ class SteeringVectorSet:
 def discover_directions(
     pos_acts: torch.Tensor,
     neg_acts: torch.Tensor,
+    method: str = "mean_diff",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute per-layer difference-of-means directions.
+    """Compute per-layer candidate directions from contrastive activations.
+
+    Methods:
+        mean_diff - normalized difference of class means. Every pair
+            weighted equally; simple, and per AxBench the strongest
+            baseline for concept *detection*.
+        pca_diff  - first (uncentered) principal component of the PAIRED
+            differences pos_i - neg_i (requires pos/neg aligned pairwise,
+            same count and order). The default in repeng and IBM's
+            activation-steering library. Because the second moment is
+            sign-blind, it is robust to sign-INCONSISTENT pairs (label
+            noise flips cancel in the mean but not in the PC); it is NOT
+            robust to a single large-magnitude outlier pair, which
+            dominates the second moment even more than the mean.
+            Sign-aligned with the mean difference so "positive projection
+            = positive class" holds for both methods.
 
     Args:
         pos_acts, neg_acts: [n_examples, n_layers, hidden] pooled activations.
 
     Returns:
-        (directions [n_layers, hidden] unit-norm, diff_norms [n_layers]).
+        (directions [n_layers, hidden] unit-norm, scales [n_layers]).
+        scales[l] is the mean paired/class difference projected onto the
+        direction - the natural per-layer unit for additive steering. For
+        mean_diff it equals ||mu_pos - mu_neg||.
     """
     if pos_acts.ndim != 3 or neg_acts.ndim != 3:
         raise ValueError("expected activations of shape [n, n_layers, hidden]")
     if pos_acts.shape[1:] != neg_acts.shape[1:]:
         raise ValueError(f"shape mismatch: {pos_acts.shape} vs {neg_acts.shape}")
+    if method not in DISCOVERY_METHODS:
+        raise ValueError(f"unknown method {method!r}; choose from {DISCOVERY_METHODS}")
 
     mu_pos = pos_acts.mean(dim=0)   # [n_layers, hidden]
     mu_neg = neg_acts.mean(dim=0)
     diff = mu_pos - mu_neg
-    norms = diff.norm(dim=-1)       # [n_layers]
-    if (norms == 0).any():
-        raise ValueError("zero difference-of-means at some layer; positive and negative sets are identical?")
-    directions = diff / norms.unsqueeze(-1)
-    return directions, norms
+
+    if method == "mean_diff":
+        norms = diff.norm(dim=-1)   # [n_layers]
+        if (norms == 0).any():
+            raise ValueError("zero difference-of-means at some layer; positive and negative sets are identical?")
+        directions = diff / norms.unsqueeze(-1)
+        return directions, norms
+
+    # pca_diff
+    if pos_acts.shape[0] != neg_acts.shape[0]:
+        raise ValueError(
+            "pca_diff needs pairwise-aligned activations (same count and order); "
+            f"got {pos_acts.shape[0]} positive vs {neg_acts.shape[0]} negative"
+        )
+    paired = (pos_acts - neg_acts).float()   # [n, n_layers, hidden]
+    dirs = []
+    for l in range(paired.shape[1]):
+        # First right singular vector of the UNCENTERED difference matrix:
+        # centering would subtract the mean difference, which is signal here.
+        _, _, vh = torch.linalg.svd(paired[:, l, :], full_matrices=False)
+        v = vh[0]
+        if v @ diff[l] < 0:
+            v = -v
+        dirs.append(v)
+    directions = torch.stack(dirs)
+    scales = (diff * directions).sum(dim=-1)
+    if (scales <= 0).any():
+        raise ValueError("degenerate pca_diff direction (zero mean difference along component)")
+    return directions, scales
 
 
 def roc_auc(pos_scores: torch.Tensor, neg_scores: torch.Tensor) -> float:
